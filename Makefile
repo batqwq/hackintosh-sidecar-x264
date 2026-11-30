@@ -33,10 +33,11 @@ endif
 
 FRAMEWORKS := -framework Foundation -framework CoreFoundation -framework CoreGraphics \
               -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
-              -framework Accelerate
+              -framework Accelerate -framework Metal
 
 OBJS := $(BUILD_DIR)/inline_hook.o \
         $(BUILD_DIR)/fls_strip.o \
+        $(BUILD_DIR)/nvenc_encoder.o \
         $(BUILD_DIR)/x264_encoder.o \
         $(BUILD_DIR)/sidecar_patch.o
 
@@ -53,10 +54,13 @@ $(BUILD_DIR)/inline_hook.o: src/inline_hook.c src/inline_hook.h | $(BUILD_DIR)
 $(BUILD_DIR)/fls_strip.o: src/fls_strip.m src/fls_strip.h | $(BUILD_DIR)
 	$(CC) $(OBJC_FLAGS) -c $< -o $@
 
+$(BUILD_DIR)/nvenc_encoder.o: src/nvenc_encoder.m src/nvenc_encoder.h | $(BUILD_DIR)
+	$(CC) $(OBJC_FLAGS) -c $< -o $@
+
 $(BUILD_DIR)/x264_encoder.o: src/x264_encoder.m src/x264_encoder.h | $(BUILD_DIR)
 	$(CC) $(OBJC_FLAGS) $(X264_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sidecar_patch.o: src/sidecar_patch.m src/fls_strip.h src/inline_hook.h src/x264_encoder.h | $(BUILD_DIR)
+$(BUILD_DIR)/sidecar_patch.o: src/sidecar_patch.m src/fls_strip.h src/inline_hook.h src/nvenc_encoder.h src/x264_encoder.h | $(BUILD_DIR)
 	$(CC) $(OBJC_FLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS)
@@ -69,9 +73,13 @@ $(BUILD_DIR)/test_fls_strip: tests/test_fls_strip.m src/fls_strip.m src/fls_stri
 $(BUILD_DIR)/test_inline_hook: tests/test_inline_hook.c src/inline_hook.c src/inline_hook.h | $(BUILD_DIR)
 	$(CC) $(C_FLAGS) -Isrc tests/test_inline_hook.c src/inline_hook.c -o $@
 
-test: $(BUILD_DIR)/test_fls_strip $(BUILD_DIR)/test_inline_hook
+$(BUILD_DIR)/test_nvenc_align: tests/test_nvenc_align.c $(BUILD_DIR)/nvenc_encoder.o src/nvenc_encoder.h | $(BUILD_DIR)
+	$(CC) $(C_FLAGS) -Isrc tests/test_nvenc_align.c $(BUILD_DIR)/nvenc_encoder.o $(FRAMEWORKS) -o $@
+
+test: $(BUILD_DIR)/test_fls_strip $(BUILD_DIR)/test_inline_hook $(BUILD_DIR)/test_nvenc_align
 	./$(BUILD_DIR)/test_fls_strip
 	./$(BUILD_DIR)/test_inline_hook
+	./$(BUILD_DIR)/test_nvenc_align
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -1,5 +1,6 @@
 #import "fls_strip.h"
 #import "inline_hook.h"
+#import "nvenc_encoder.h"
 #import "x264_encoder.h"
 
 #import <CoreFoundation/CoreFoundation.h>
@@ -165,12 +166,12 @@ static void my_rp_srv_setflags(id self, SEL _cmd, uint32_t flags) {
 }
 
 static int opack_scale_rewrite_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static int cached = -2;
+    if (cached == -2) {
         const char *e = getenv("SIDECAR_OPACK_SCALE");
-        cached = (e && *e && atoi(e) == 0) ? 0 : 1;
+        cached = (e && *e) ? (atoi(e) != 0 ? 1 : 0) : -1;
     }
-    return cached;
+    return (cached >= 0) ? cached : (sidecar_nvenc_available() ? 0 : 1);
 }
 
 static NSData *rewrite_opack_scale_inner(NSData *inner) {
@@ -287,7 +288,13 @@ static void note_keyframe_sent(void) {
 }
 
 static long long get_max_bps(void) {
-    return get_env_ll("SIDECAR_MAX_KBPS", 4000, 400, 20000) * 1000LL;
+    long long def_kbps = sidecar_nvenc_active() ? 16000 : 4000;
+    return get_env_ll("SIDECAR_MAX_KBPS", def_kbps, 400, 40000) * 1000LL;
+}
+
+static int get_target_fps(void) {
+    long long def_fps = sidecar_nvenc_active() ? 60 : 30;
+    return (int)get_env_ll("SIDECAR_FPS", def_fps, 5, 120);
 }
 
 static int get_kfi(void) {
@@ -339,6 +346,9 @@ static OSStatus handle_set_property(
             adjNum = @(bps);
             passVal = (__bridge CFTypeRef)adjNum;
             extraDrl = make_data_rate_limits(bps);
+            if (sidecar_nvenc_active()) {
+                sidecar_nvenc_set_bitrate(bps, maxBps, orig_fn);
+            }
         } else if ([k isEqualToString:(__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval]) {
             int kfi = get_kfi();
             long long v = [(__bridge NSNumber *)propertyValue longLongValue];
@@ -356,7 +366,8 @@ static OSStatus handle_set_property(
             }
         } else if ([k isEqualToString:(__bridge NSString *)kVTCompressionPropertyKey_RealTime]) {
             const char *rtEnv = getenv("SIDECAR_RT");
-            int wantRT = (rtEnv && *rtEnv && atoi(rtEnv) != 0) ? 1 : 0;
+            int defRT = sidecar_nvenc_active() ? 1 : 0;
+            int wantRT = (rtEnv && *rtEnv) ? (atoi(rtEnv) != 0 ? 1 : 0) : defRT;
             adjNum = @(wantRT);
             passVal = (__bridge CFTypeRef)adjNum;
         }
@@ -416,6 +427,11 @@ static OSStatus my_VTCompressionSessionCreateWithOptions(
     CFDictionaryRef options,
     VTCompressionSessionRef *compressionSessionOut)
 {
+    if (sidecar_nvenc_active() && codecType == kCMVideoCodecType_H264 && width >= 2000) {
+        os_log_info(patch_log(), "NVENC deferring direct 'avc1' %dx%d to 'ftvc' aligned wrapper",
+                    width, height);
+        return -12908;
+    }
     if (codecType != 'ftvc') {
         return g_orig_VTCompCreateOpts(
             allocator, width, height, codecType, encoderSpecification,
@@ -424,7 +440,11 @@ static OSStatus my_VTCompressionSessionCreateWithOptions(
     }
 
     int32_t orig_w = width, orig_h = height;
-    if (sidecar_rescale_enabled() && width >= 2000) {
+    const char *rescaleEnv = getenv("SIDECAR_RESCALE");
+    int wantRescale = (rescaleEnv && *rescaleEnv)
+        ? (atoi(rescaleEnv) != 0 ? 1 : 0)
+        : (sidecar_nvenc_active() ? 0 : 1);
+    if (wantRescale && width >= 2000) {
         width = (width / 2) & ~15;
         height = (height / 2) & ~15;
     }
@@ -444,6 +464,7 @@ static OSStatus my_VTCompressionSessionCreateWithOptions(
     mspec[@"H264EntropyMode"] = @"CABAC";
 
     if (orig_w >= 2000 && outputCallback != NULL) {
+        sidecar_nvenc_reset();
         sidecar_x264_reset();
         g_orig_enc_cb = outputCallback;
         g_orig_enc_refcon = outputCallbackRefCon;
@@ -460,7 +481,8 @@ static OSStatus my_VTCompressionSessionCreateWithOptions(
     if (st == noErr && compressionSessionOut && *compressionSessionOut) {
         vt_sess_set_prop_fn setProp = g_orig_VTSessSetProp ? g_orig_VTSessSetProp : VTSessionSetProperty;
         const char *rtEnv = getenv("SIDECAR_RT");
-        int wantRT = (rtEnv && *rtEnv) ? (atoi(rtEnv) ? 1 : 0) : ((width < 2000) ? 1 : 0);
+        int wantRT = (rtEnv && *rtEnv) ? (atoi(rtEnv) ? 1 : 0)
+                   : (sidecar_nvenc_active() ? 1 : ((width < 2000) ? 1 : 0));
         setProp(*compressionSessionOut, kVTCompressionPropertyKey_RealTime, wantRT ? kCFBooleanTrue : kCFBooleanFalse);
         setProp(*compressionSessionOut, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse);
 
@@ -499,12 +521,6 @@ static OSStatus my_VTCompressionSessionEncodeFrame(
             frameProperties, sourceFrameRefCon, infoFlagsOut);
     }
 
-    CVPixelBufferRef scaledBuf = NULL;
-    if (sidecar_rescale_enabled() && CVPixelBufferGetWidth(imageBuffer) > 2000) {
-        scaledBuf = sidecar_scale_frame_half(imageBuffer);
-        if (scaledBuf) imageBuffer = scaledBuf;
-    }
-
     double now = CFAbsoluteTimeGetCurrent();
     if (frameProperties && CFGetTypeID(frameProperties) == CFDictionaryGetTypeID()) {
         id kv = ((__bridge NSDictionary *)frameProperties)[@"EncoderForceKeyframe"];
@@ -518,13 +534,40 @@ static OSStatus my_VTCompressionSessionEncodeFrame(
     BOOL is420 = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                   pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
 
+    const char *rescaleEnv = getenv("SIDECAR_RESCALE");
+    BOOL forceRescale = (rescaleEnv && *rescaleEnv && atoi(rescaleEnv) != 0);
+    BOOL wantKf = g_kf_pending ? YES : NO;
+
     OSStatus st = noErr;
-    if (is420 && g_orig_enc_cb) {
-        BOOL wantKf = g_kf_pending ? YES : NO;
+    BOOL encoded = NO;
+    if (sidecar_nvenc_active() && !forceRescale && is420 && g_orig_enc_cb) {
+        vt_sess_set_prop_fn setProp = g_orig_VTSessSetProp ? g_orig_VTSessSetProp : VTSessionSetProperty;
+        OSStatus nvSt = sidecar_nvenc_encode(
+            imageBuffer, presentationTimeStamp, duration, frameProperties, wantKf,
+            get_max_bps(), get_target_fps(), get_kfi(),
+            g_orig_VTCompCreateOpts, g_orig_VTCompEncodeFrame, setProp,
+            g_orig_enc_cb, g_orig_enc_refcon, sourceFrameRefCon,
+            note_keyframe_sent, infoFlagsOut);
+        if (nvSt == noErr) {
+            st = noErr;
+            encoded = YES;
+        }
+    }
+
+    CVPixelBufferRef scaledBuf = NULL;
+    if (!encoded && is420 && g_orig_enc_cb) {
+        if ((sidecar_rescale_enabled() || !sidecar_nvenc_active()) &&
+            CVPixelBufferGetWidth(imageBuffer) > 2000) {
+            scaledBuf = sidecar_scale_frame_half(imageBuffer);
+            if (scaledBuf) imageBuffer = scaledBuf;
+        }
         st = sidecar_x264_encode_and_dispatch(
             imageBuffer, presentationTimeStamp, duration, wantKf,
             g_orig_enc_cb, g_orig_enc_refcon, sourceFrameRefCon, note_keyframe_sent);
-    } else {
+        encoded = YES;
+    }
+
+    if (!encoded) {
         st = g_orig_VTCompEncodeFrame(
             session, imageBuffer, presentationTimeStamp, duration,
             frameProperties, sourceFrameRefCon, infoFlagsOut);
@@ -566,10 +609,11 @@ static void clamp_vc_config(id cfg, BOOL forcedSidecar) {
     unsigned long long width = mw ? ((u64_get_fn)method_getImplementation(mw))(cfg, sel_registerName("customWidth")) : 0;
 
     if (forcedSidecar || tiles >= 2 || (width >= 2000ULL && txMax >= 15000000ULL)) {
-        unsigned long long newMin  = (unsigned long long)get_env_ll("SIDECAR_MIN_KBPS", 800, 100, 10000) * 1000ULL;
+        BOOL nvOn = sidecar_nvenc_active() ? YES : NO;
+        unsigned long long newMin  = (unsigned long long)get_env_ll("SIDECAR_MIN_KBPS", nvOn ? 2000 : 800, 100, 10000) * 1000ULL;
         unsigned long long newMax  = (unsigned long long)get_max_bps();
-        unsigned long long newInit = (unsigned long long)get_env_ll("SIDECAR_INIT_KBPS", 2500, 200, 16000) * 1000ULL;
-        unsigned long long newFps  = (unsigned long long)get_env_ll("SIDECAR_FPS", 30, 5, 60);
+        unsigned long long newInit = (unsigned long long)get_env_ll("SIDECAR_INIT_KBPS", nvOn ? 8000 : 2500, 200, 20000) * 1000ULL;
+        unsigned long long newFps  = (unsigned long long)get_target_fps();
         unsigned long long newKfi  = (unsigned long long)get_kfi();
 
         if (smt) ((u64_set_fn)method_getImplementation(smt))(cfg, sel_registerName("setTilesPerFrame:"), 1ULL);
@@ -598,9 +642,10 @@ static BOOL my_vc_applyClientDict(id self, SEL _cmd, id dict) {
         BOOL highRate  = ([tmax isKindOfClass:[NSNumber class]] && [(NSNumber *)tmax longLongValue] >= 15000000LL);
         if ((multiTile && (highRate || highRes)) || (highRes && highRate)) {
             isSidecar = YES;
-            unsigned long long newMin = (unsigned long long)get_env_ll("SIDECAR_MIN_KBPS", 800, 100, 10000) * 1000ULL;
+            BOOL nvOn = sidecar_nvenc_active() ? YES : NO;
+            unsigned long long newMin = (unsigned long long)get_env_ll("SIDECAR_MIN_KBPS", nvOn ? 2000 : 800, 100, 10000) * 1000ULL;
             unsigned long long newMax = (unsigned long long)get_max_bps();
-            unsigned long long newFps = (unsigned long long)get_env_ll("SIDECAR_FPS", 30, 5, 60);
+            unsigned long long newFps = (unsigned long long)get_target_fps();
             unsigned long long newKfi = (unsigned long long)get_kfi();
 
             NSMutableDictionary *md = [d mutableCopy];
@@ -639,6 +684,7 @@ static BOOL my_vc_applyXpcDict(id self, SEL _cmd, void *xpcDict) {
 static void init_avconferenced(void) {
     dlopen("/System/Library/PrivateFrameworks/AVConference.framework/AVConference", RTLD_LAZY);
     dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY);
+    sidecar_nvenc_prewarm();
 
     inline_hook_install(dlsym(RTLD_DEFAULT, "VTCompressionSessionCreateWithOptions"),
                         (void *)my_VTCompressionSessionCreateWithOptions,

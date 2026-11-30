@@ -39,3 +39,11 @@ If any of `RVRA1`, `QS`, `CH`, `CH1`, `CR`, `FA`, `POS`, `AS`, `POSE`, `EOD`, `R
 ### 3. Safe Dynamic x86_64 Inline Hooking (`src/inline_hook.c`)
 
 VideoToolbox C APIs are hooked via `dlsym(RTLD_DEFAULT, ...)` and a compact x86_64 instruction-length decoder (`x86_64_safe_prologue_len`) that measures `>= 12` bytes of relocatable prologue instructions (`endbr64`, `nop`, `push r64`, `mov`/`test`/`xor`/`sub`/`add`/`lea` without RIP-relative ModRM) and builds an RWX trampoline without embedding per-OS byte signatures or fixed memory offsets.
+
+### 4. Optional Hardware NVENC Path (`src/nvenc_encoder.m`)
+
+When `libnvencvt.dylib` is available (`org.nvenc.videoencoder.avc`), the patch unlocks full 2x Retina HiDPI (`scale=2`) and up to 60 fps (`~7–9 ms/frame` GPU encode) with three targeted fixes:
+
+1. **Pre-warming Metal Outside VideoToolbox Stacks**: `libnvencvt.dylib` refuses to register encoders if loaded from inside `VTCompressionSessionCreate*` and gates Ampere GPUs behind `NVENCVT_AMPERE_ENC=1`. `init_avconferenced()` exports `NVENCVT_AMPERE_ENC=1` and asynchronously calls `MTLCreateSystemDefaultDevice()` on a GCD queue before any session starts, while deferring Sidecar's direct `avc1` probe (`-12908`) into the `'ftvc'` wrapper.
+2. **Low-Latency Reference Configuration (`NVENCVT_REFS=1`, `NVENCVT_DPB_EXTRA=0`)**: Forces `num_ref_frames = 1` (`max_dec_frame_buffering = 1`) and `CABAC` so iPad `AppleAVD` decodes keyframes without continuous RTCP FIR requests.
+3. **16-Byte Downward Alignment via IOSurface Pool**: Hardware H.264 NVENC requires widths divisible by 16 (`3180x2384` / `3052x2384` trigger `-12912` MMU faults), while rounding upward (`3184`) exceeds Sidecar's negotiated bounds and unaligned IOSurface submission triggers VideoToolbox's software scaler. Copying into a pooled IOSurface `CVPixelBuffer` aligned downward (`inW & ~15`, e.g., `3168x2384` / `3040x2384`) avoids both bottlenecks and automatically falls back to `libx264` on persistent errors.
