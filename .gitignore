@@ -1,0 +1,7 @@
+build/
+*.o
+*.dylib
+*.dSYM/
+.DS_Store
+tests/test_fls_strip
+tests/test_inline_hook
