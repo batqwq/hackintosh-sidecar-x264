@@ -44,7 +44,9 @@ If `x264` is installed in a custom prefix:
 X264_PREFIX=/path/to/x264 make test all
 ```
 
-Build output: `build/sidecar_x264_patch.dylib` (ad-hoc signed `x86_64`).
+Build outputs:
+- `build/sidecar_x264_patch.dylib` (ad-hoc signed `x86_64`, wireless Sidecar)
+- `build/watch_unlock_bt_patch.dylib` (ad-hoc signed `x86_64`, optional Apple Watch Auto Unlock BLE `LinkReady` fix)
 
 ---
 
@@ -67,6 +69,26 @@ To uninstall and restore stock Sidecar daemons:
 ```sh
 ./scripts/uninstall.sh
 ```
+
+---
+
+## Optional: Apple Watch Auto Unlock (`watch_unlock_bt_patch`)
+
+Also included is an optional userspace patch for **Apple Watch Auto Unlock** on x86_64 Hackintosh systems with third-party Bluetooth/Wi-Fi drivers (e.g., MediaTek MT7922 via `MtkWirelessBT` / `MtkWirelessWifi`) without an Apple Wi-Fi card or T2/SEP `DCRT` (tested on macOS 26.7.2 + watchOS 27.2).
+
+- **`watch_unlock_bt_patch.dylib`**: Dynamically scans `bluetoothd` `__TEXT,__text` (no hardcoded OS offsets) to bypass the `ReadRemoteUsedFeaturesCB` `LE_READY_WAIT_FOR_PHY` stall (`0x74 -> 0xeb`) so `SFBLEConnection` / GATT / L2CAP CoC connects cleanly.
+- **`sharingd` ranging-skip defaults** (`phoneAutoUnlockSkipRanging = YES`, `DisableRanging = YES`): Bypasses Apple `NIRanging` / 802.11az Wi-Fi ToF ranging when third-party Wi-Fi drivers return `kIOReturnUnsupported` for `RANGING_*` ioctls.
+
+Install / uninstall separately from Sidecar:
+
+```sh
+make test
+make watch-unlock   # builds only watch_unlock_bt_patch.dylib (does not require x264)
+./scripts/install-watch-unlock.sh
+./scripts/uninstall-watch-unlock.sh
+```
+
+See [docs/WATCH-UNLOCK.md](docs/WATCH-UNLOCK.md) for the full protocol breakdown and **important physical-proximity security tradeoffs** (wrist-unlock, BLE encryption, and AKS crypto remain active, but Wi-Fi 2–3 m distance enforcement and BLE relay protection are bypassed).
 
 ---
 
